@@ -545,3 +545,25 @@ test('el historial estima cuántos bloques de 5 h quedan de la semana', async ($
   expect(await pane.find({ type: 'Text', text: /^Con 40 % semanal restante, alcanza para 2,\d bloques de 5 horas\.$/ })).toBeTruthy()
   await pane.unmount()
 })
+
+for (const [lang, title, less] of [['es', 'Uso por día', 'Menos'], ['en', 'Usage by day', 'Less']] as const) {
+  test(`el historial muestra el calendario de uso por día (${lang})`, async ($, on) => {
+    const d = new Date()
+    const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+    // Lo guardado no se pierde aunque los registros ya no lo tengan.
+    const store = new Map<string, unknown>([['config', { lang, sleepStart: 0, sleepEnd: 0 }], ['uso-dias', { '2026-01-05': 7, [key]: 1 }]])
+    setupWeek(on, store, { sessions: [], weekly: [], titles: {}, days: { [key]: 12.5 } })
+    on('ui.open', () => ({ value: { isPlaced: true } }))
+    await $.command.run({ command: 'uso-historial', args: '' })
+    const pane = await $.ui.mount({
+      plugin: 'uso-por-sesion', component: 'Pane', requestId: 'uso-config', surface: 'desktop',
+      props: { title: 'Uso por sesión', isFocused: false, bodyColumns: 60, placement: 'dock', scroll: { offset: 0, bodyRows: 40 }, view: {} },
+    })
+    expect(await pane.find({ type: 'Text', text: new RegExp(`^${title}$`) })).toBeTruthy()
+    const svg = await pane.find({ type: 'Svg' })
+    expect(JSON.stringify(svg)).toContain(less)
+    for (let k = 0; k < 50 && (store.get('uso-dias') as Record<string, number>)[key] !== 12.5; k++) await new Promise(r => setTimeout(r, 10))
+    expect(store.get('uso-dias')).toEqual({ '2026-01-05': 7, [key]: 12.5 })
+    await pane.unmount()
+  })
+}

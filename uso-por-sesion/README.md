@@ -91,6 +91,7 @@ En **⚙ Configuración → Ajustes** cada persona ajusta con − / +:
 
 ## Historial
 
+- **Uso por día:** un calendario con un cuadro por día, más azul mientras más usaste Claude Code ese día (costo a precios de API según tus registros locales). Pasa el mouse por un cuadro para ver la fecha y el valor. Los días se guardan, así siguen ahí aunque Claude Code borre los registros viejos; la primera vez que abres el historial lee todos tus registros (puede tardar unos minutos); después no hace lecturas extra.
 - **Periodo:** última semana (barras por bloque de 5 h, con la línea del freno y el gráfico semanal), último mes (por día), último año (por semana) o histórico (por mes).
 - **Sesión:** filtra para ver solo una sesión; disponible en semana y mes.
 - **Agrupar** (semana y mes): **por ventana de 5 h** (cada barra rotulada con su hora de reinicio y líneas punteadas entre días) o **por día**.

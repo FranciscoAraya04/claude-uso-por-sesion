@@ -32,6 +32,14 @@ const weekCosts = atom({ plugin: 'uso-por-sesion', key: 'weekCosts2' } as const,
 const WEEK_COSTS_KEY = 'costo-semanas-v2'
 // Semanas cuyo costo se está calculando, para no lanzar el cálculo dos veces.
 const COSTING = new Set<string>()
+// Uso por día (USD a precios de API) para el calendario del historial. Se guarda porque Claude Code borra los registros viejos.
+const DAYS_KEY = 'uso-dias'
+// Marca de que ya se leyeron una vez todos los registros para rellenar los días anteriores al calendario.
+const DAYS_FILLED_KEY = 'uso-dias-completo'
+const daysRev = atom({ plugin: 'uso-por-sesion', key: 'daysRev' } as const, 0)
+let daysBusy = false
+// Un solo intento por sesión: si falla, no se repite en cada redibujo.
+const FILL_TRIED = { done: false }
 const cfgTab = atom({ plugin: 'uso-por-sesion', key: 'cfgTab' } as const, 'sesiones')
 // Sesión cuyo botón ∞ espera el segundo toque de confirmación ('' = ninguna).
 const armed = atom({ plugin: 'uso-por-sesion', key: 'armed' } as const, '')
@@ -512,7 +520,8 @@ async function refresh($: $T) {
     await update($, status, () => L('Error al leer registros: salida incompleta.', 'Error reading logs: incomplete output.'))
     return
   }
-  const scan = parsed as { sessions: { id: string; title: string | null; w: number }[]; weekly?: { id: string; title: string | null; ww: number }[]; titles?: Record<string, string>; usd?: { block: number; week: number } }
+  const scan = parsed as { sessions: { id: string; title: string | null; w: number }[]; weekly?: { id: string; title: string | null; ww: number }[]; titles?: Record<string, string>; usd?: { block: number; week: number }; days?: Record<string, number> }
+  await saveDays($, scan.days)
   const { sessions } = scan
   const titles = scan.titles ?? {}
   const total = sessions.reduce((s, x) => s + x.w, 0) || 1
@@ -682,6 +691,78 @@ async function loadWeekCost($: $T, endIso: string) {
     await $.store.set(WEEK_COSTS_KEY, all)
   }
   await update($, weekCosts, () => ({ ...all }))
+}
+
+// Suma al calendario los días leídos. Se queda el mayor de cada uno: con registros ya borrados, lo leído viene incompleto.
+async function saveDays($: $T, found: Record<string, number> | undefined) {
+  if (!found) return
+  const raw = await $.store.get(DAYS_KEY)
+  const days: Record<string, number> = raw && typeof raw === 'object' ? { ...(raw as Record<string, number>) } : {}
+  let changed = false
+  for (const [d, v] of Object.entries(found)) {
+    const r = Math.round(v * 100) / 100
+    if (r > (days[d] ?? 0)) { days[d] = r; changed = true }
+  }
+  if (changed) await $.store.set(DAYS_KEY, days)
+}
+
+// Rellena los días pasados: una sola vez, la primera que se abre el historial. Después los días salen gratis de la
+// lectura que ya se hace para la franja (refresh).
+async function fillDays($: $T) {
+  if (daysBusy || (await $.store.get(DAYS_FILLED_KEY))) return
+  daysBusy = true
+  try {
+    const r = await $.process.run(['node', `${$.plugin.root}/hooks/scan.js`, 'cost', '0', String(Date.now())], { timeoutMs: 600000 })
+    if (r.exitCode !== 0) return
+    await saveDays($, (JSON.parse(r.stdout) as { days?: Record<string, number> }).days)
+    await $.store.set(DAYS_FILLED_KEY, true)
+  } finally {
+    daysBusy = false
+    await update($, daysRev, n => n + 1)
+  }
+}
+
+const calKey = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+
+// Calendario: una columna por semana (de lunes a domingo) y un cuadro por día, más azul mientras más uso.
+// Los 4 tonos reparten los días con uso en cuartos, para que un día extremo no deje a los demás pálidos.
+function calendarChart(days: Record<string, number>, width: number, now: Date): { svg: string; height: number; from: string } {
+  const left = 30, top = 16, cell = 11, step = 14
+  const weeks = Math.min(53, Math.max(4, Math.floor((width - left) / step)))
+  const loc = CFG.lang === 'en' ? 'en-US' : 'es-CL'
+  const first = new Date(now.getFullYear(), now.getMonth(), now.getDate() - ((now.getDay() + 6) % 7) - (weeks - 1) * 7)
+  const from = calKey(first), today = calKey(now)
+  const used = Object.entries(days).filter(([d, v]) => d >= from && v > 0).map(([, v]) => v).sort((a, b) => a - b)
+  const cut = [0.25, 0.5, 0.75].map(q => used[Math.floor(q * used.length)] ?? Infinity)
+  const height = top + 7 * step + 18
+  const square = (x: number, y: number, level: number, title = '') =>
+    `<rect x="${x}" y="${y}" width="${cell}" height="${cell}" rx="2" ${level ? `fill="#3b82f6" fill-opacity="${[0.28, 0.5, 0.75, 1][level - 1]}"` : 'class="e"'}>${title && `<title>${esc(title)}</title>`}</rect>`
+  let out = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" font-family="sans-serif" font-size="10"><style>.e{fill:#2e2d2a}.m{fill:#8f8d85}@media (prefers-color-scheme: light){.e{fill:#e9e7e0}.m{fill:#6b6963}}</style>`
+  for (const r of [0, 2, 4]) {
+    const d = new Date(first.getFullYear(), first.getMonth(), first.getDate() + r)
+    out += `<text x="0" y="${top + r * step + 9}" class="m">${esc(d.toLocaleDateString(loc, { weekday: 'short' }).replace('.', ''))}</text>`
+  }
+  let lastLabel = -3
+  for (let w = 0; w < weeks; w++) {
+    const x = left + w * step
+    for (let r = 0; r < 7; r++) {
+      const d = new Date(first.getFullYear(), first.getMonth(), first.getDate() + w * 7 + r)
+      const key = calKey(d)
+      if (key > today) break
+      if (d.getDate() === 1 && w - lastLabel >= 3 && w < weeks - 1) {
+        out += `<text x="${x}" y="10" class="m">${esc(d.toLocaleDateString(loc, { month: 'short' }).replace('.', ''))}</text>`
+        lastLabel = w
+      }
+      const v = days[key] ?? 0
+      const name = d.toLocaleDateString(loc, { weekday: 'long', day: 'numeric', month: 'long' })
+      out += square(x, top + r * step, v > 0 ? 1 + cut.filter(c => v >= c).length : 0, `${name}: ${v > 0 ? usd(v) : L('sin uso registrado', 'no recorded usage')}`)
+    }
+  }
+  const ly = height - 12
+  out += `<text x="${left}" y="${ly + 9}" class="m">${L('Menos', 'Less')}</text>`
+  for (let k = 0; k < 5; k++) out += square(left + 38 + k * step, ly, k)
+  out += `<text x="${left + 38 + 5 * step + 3}" y="${ly + 9}" class="m">${L('Más', 'More')}</text></svg>`
+  return { svg: out, height, from }
 }
 
 const usd = (n: number) => `US$ ${n >= 100 ? Math.round(n).toLocaleString(CFG.lang === 'en' ? 'en-US' : 'es-CL') : (CFG.lang === 'en' ? n.toFixed(2) : n.toFixed(2).replace('.', ','))}`
@@ -1781,6 +1862,14 @@ export const register: Register = on => {
     const weekly = curReset
       ? { ...weeklyChart(all.slice().reverse(), width, wkEnd, wk ? Date.parse(wkEnd) : Date.now(), wk ? null : snapNow!.weekly, wk > 0), end: wkEnd }
       : null
+    await read($, daysRev)
+    if (!FILL_TRIED.done) {
+      FILL_TRIED.done = true
+      void fillDays($).catch(() => {})
+    }
+    const rawDays = await $.store.get(DAYS_KEY)
+    const days = rawDays && typeof rawDays === 'object' ? (rawDays as Record<string, number>) : null
+    const cal = days && Object.keys(days).length ? calendarChart(days, width, new Date()) : null
     const ranges = [
       { value: 'semana', label: L('Última semana', 'Last week') },
       { value: 'mes', label: L('Último mes', 'Last month') },
@@ -1790,6 +1879,16 @@ export const register: Register = on => {
     return (
       <Box flexDirection="column" gap="sm">
         {tabs}
+        {Svg && (
+          <Box flexDirection="column" gap="sm">
+            <Text size="caption" weight="medium">{L('Uso por día', 'Usage by day')}</Text>
+            {cal
+              ? <Svg source={cal.svg} alt={L('Calendario de uso por día', 'Daily usage calendar')} width={width} height={cal.height} isInteractive />
+              : <Text size="caption" dimColor>{daysBusy
+                ? L('Leyendo tus registros por primera vez… puede tardar unos minutos.', 'Reading your logs for the first time… this can take a few minutes.')
+                : L('Aún no hay días con uso registrado.', 'No days with recorded usage yet.')}</Text>}
+          </Box>
+        )}
         <Box flexDirection={(e.props.bodyColumns ?? 60) >= 110 ? "row" : "column"} flexWrap="wrap" gap="sm" alignItems={(e.props.bodyColumns ?? 60) >= 110 ? "center" : "flex-start"}>
           {Select && <Select key="range" label={L('Periodo', 'Period')} options={ranges} value={range} onSelect={v => void update($, histRange, () => v)} />}
           {Select && perSession && (

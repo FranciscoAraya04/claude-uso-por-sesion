@@ -1,7 +1,7 @@
 // Reparte el consumo entre sesiones leyendo ~/.claude/projects: el del bloque de 5 h y el de la semana.
 // Uso: node scan.js <inicioBloqueMs> <cacheFile> [inicioSemanaMs]
-//   -> JSON { sessions: [{ id, title, w }], weekly: [{ id, title, ww }], titles: { id: title }, usd: { block, week } }
-// Costo de un periodo cualquiera (semanas pasadas, sin caché): node scan.js cost <desdeMs> <hastaMs> -> JSON { usd }
+//   -> JSON { sessions: [{ id, title, w }], weekly: [{ id, title, ww }], titles: { id: title }, usd: { block, week }, days: { 'AAAA-MM-DD': usd } }
+// Costo de un periodo cualquiera (semanas pasadas, sin caché): node scan.js cost <desdeMs> <hastaMs> -> JSON { usd, days }
 // w, ww y usd están en USD a precios de lista de la API (estimación: no incluye herramientas de servidor).
 const fs = require('fs')
 const path = require('path')
@@ -48,8 +48,11 @@ const sinceWeek = Number(process.argv[4]) || 0
 let raw = null
 try { raw = JSON.parse(fs.readFileSync(cacheFile, 'utf8')) } catch {}
 const valid = raw && raw.v === CACHE_V
-const keepFrom = sinceWeek ? Math.min(since, sinceWeek) : Math.min(since, valid ? raw.keepFrom : since)
-const cache = valid && raw.keepFrom <= keepFrom ? raw.files || {} : {}
+const wanted = sinceWeek ? Math.min(since, sinceWeek) : Math.min(since, valid ? raw.keepFrom : since)
+const usable = valid && raw.keepFrom <= wanted
+const cache = usable ? raw.files || {} : {}
+// Se guarda desde la medianoche anterior, para que el día en que parte el periodo quede completo en el uso por día.
+const keepFrom = usable ? Math.max(raw.keepFrom, new Date(wanted).setHours(0, 0, 0, 0)) : new Date(wanted).setHours(0, 0, 0, 0)
 
 const files = []
 for (const proj of safeList(root)) {
@@ -92,6 +95,9 @@ for (const e of Object.values(next)) {
   }
 }
 
+// Uso por día local; un primer día a medias (caché que parte después de medianoche) no se informa.
+const days = {}
+const daysFrom = new Date(keepFrom - 1).setHours(24, 0, 0, 0)
 const bySid = {}
 for (const e of Object.values(next)) {
   const s = (bySid[e.sid] ??= { id: e.sid, title: null, w: 0, ww: 0 })
@@ -103,6 +109,7 @@ for (const e of Object.values(next)) {
   }
   for (const [id, m] of Object.entries(e.msgs)) {
     if (owner[id] !== e) continue
+    if (m[0] >= daysFrom) addDay(days, m[0], m[1])
     if (m[0] >= since) s.w += m[1]
     if (sinceWeek && m[0] >= sinceWeek) s.ww += m[1]
   }
@@ -115,7 +122,13 @@ const titles = {}
 for (const [id, t] of Object.entries(stale)) if (t) titles[id] = t
 for (const s of all) if (s.title) titles[s.id] = s.title
 const usd = { block: all.reduce((a, s) => a + s.w, 0), week: all.reduce((a, s) => a + s.ww, 0) }
-process.stdout.write(JSON.stringify({ sessions, weekly, titles, usd }))
+process.stdout.write(JSON.stringify({ sessions, weekly, titles, usd, days }))
+
+function addDay(days, ts, w) {
+  const d = new Date(ts)
+  const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+  days[key] = (days[key] || 0) + w
+}
 
 function parseLine(line, entry, from) {
   if (!line.includes('"usage"') && !line.includes('-title"')) return
@@ -189,7 +202,8 @@ function safeList(dir) {
 
 // Suma el costo de los mensajes entre dos fechas leyendo todos los registros modificados desde entonces.
 function costMode(from, to) {
-  const seen = new Set()
+  const seen = new Map()
+  const days = {}
   let usd = 0
   for (const proj of safeList(root)) {
     const dir = path.join(root, proj)
@@ -203,15 +217,19 @@ function costMode(from, to) {
           let j
           try { j = JSON.parse(line) } catch { return }
           const m = j.message
-          if (j.type !== 'assistant' || !m || !m.usage || !m.id || seen.has(m.id)) return
+          if (j.type !== 'assistant' || !m || !m.usage || !m.id) return
           const ts = Date.parse(j.timestamp)
           if (!(ts >= from && ts < to)) return
-          seen.add(m.id)
-          usd += weight(m.model || '', m.usage)
+          // El mismo mensaje sale en varias líneas mientras se escribe (y en copias): se suma solo lo que creció.
+          const w = weight(m.model || '', m.usage), old = seen.get(m.id) || 0
+          if (w <= old) return
+          seen.set(m.id, w)
+          usd += w - old
+          addDay(days, ts, w - old)
         })
       }
     }
   }
-  process.stdout.write(JSON.stringify({ usd }))
+  process.stdout.write(JSON.stringify({ usd, days }))
   process.exit(0)
 }
