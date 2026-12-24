@@ -78,7 +78,9 @@ En **⚙ Configuración → Ajustes** cada persona ajusta con − / +:
 | Ajuste | Por defecto | Qué hace |
 | --- | --- | --- |
 | Margen de cierre | 2 % | Cuánto antes del tope de una sesión empieza el cierre ordenado (y, cerca del 100 %, cuándo se avisa que viene el corte). |
-| Freno global | 83 % | % del bloque de 5 h en que se frenan todas las sesiones. Lo que queda sobre él es el margen para cerrar ordenado. |
+| Freno global | activado | Interruptor. Desactivado, nada se detiene por el uso total: cerca del 100 % solo se le avisa a Claude. Los topes por sesión y las pausas siguen. |
+| Retomar en el siguiente bloque de 5 horas | activado | Si una sesión sin freno llega cerca del 100 %, deja programado un prompt para que continúe sola tras el reinicio. Al desactivarlo se cancelan los que estaban en la cola. |
+| Frenar al llegar a | 83 % | % del bloque de 5 h en que se frenan todas las sesiones. Lo que queda sobre él es el margen para cerrar ordenado. |
 | Reanudar tras el reinicio | 2 min | Espera después del reinicio antes de retomar las sesiones frenadas. |
 | Tope por defecto | 35 % | Tope de toda sesión sin uno propio (0 = sin tope). |
 | Paso de − / + | 10 % | Cuánto sube o baja el tope de una sesión con cada toque. |

@@ -78,7 +78,9 @@ Leave work queued for when the limit resets, without staying up and without spen
 
 | Setting | Default | What it does |
 | --- | --- | --- |
-| Global brake | 83 % | % of the 5-hour block at which every session stops. What's left above it is the margin to close cleanly. |
+| Global brake | on | Switch. When off, nothing stops because of total usage: near 100 % Claude only gets a heads-up. Per-session caps and pauses still work. |
+| Resume in the next 5-hour block | on | When a session without brake gets close to 100 %, a prompt is queued so it continues on its own after the reset. Turning it off cancels the ones already queued. |
+| Brake at | 83 % | % of the 5-hour block at which every session stops. What's left above it is the margin to close cleanly. |
 | Close margin | 2 % | How far before a cap the clean stop starts (and, near 100 %, when the cutoff heads-up is given). |
 | Resume after reset | 2 min | Wait after the reset before braked sessions resume. |
 | Default cap | 35 % | Cap for any session without its own (0 = no cap). |

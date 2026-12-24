@@ -203,7 +203,7 @@ test('una sesión abierta sin uso aparece con el nombre de su carpeta', async ($
   await ui.unmount()
 })
 
-function setupWeek(on: Parameters<Parameters<typeof test>[1]>[1], store: Map<string, unknown>, scan: object) {
+function setupWeek(on: Parameters<Parameters<typeof test>[1]>[1], store: Map<string, unknown>, scan: object | ((argv: string[]) => object)) {
   const resetsAt = new Date(Date.now() + 3600e3).toISOString()
   const weekReset = new Date(Date.now() + 3 * 86400e3).toISOString()
   on('session.usage', () => ({ value: { startedAt: 0, context: {}, rateLimits: [{ kind: 'five_hour', percentUsed: 20, resetsAt }, { kind: 'seven_day', percentUsed: 60, resetsAt: weekReset }] } }))
@@ -211,7 +211,7 @@ function setupWeek(on: Parameters<Parameters<typeof test>[1]>[1], store: Map<str
   on('store.get', (_, e) => ({ value: store.get(e.key) }))
   on('store.set', (_, e) => (store.set(e.key, e.value), { value: undefined }))
   on('store.delete', (_, e) => (store.delete(e.key), { value: undefined }))
-  on('process.run', () => ({ value: { exitCode: 0, stdout: JSON.stringify(scan), stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
+  on('process.run', (_, e) => ({ value: { exitCode: 0, stdout: JSON.stringify(typeof scan === 'function' ? scan([...(e as unknown as { argv: string[] }).argv]) : scan), stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
   const toasts: string[] = []
   on('ui.toast', (_, e) => (toasts.push(JSON.stringify(e)), { value: undefined }))
   on('clock.now', () => ({ value: Date.now() }))
@@ -567,3 +567,61 @@ for (const [lang, title, less] of [['es', 'Uso por día', 'Menos'], ['en', 'Usag
     await pane.unmount()
   })
 }
+
+test('el historial se dibuja con más de 64 sesiones en el mes', async ($, on) => {
+  const top = Array.from({ length: 90 }, (_, i) => ({ title: `Sesión ${i}`, pct: 90 - i }))
+  const store = new Map<string, unknown>([['config', { lang: 'es', sleepStart: 0, sleepEnd: 0 }], ['historial', [
+    { resetsAt: new Date(Date.now() - 86400e3).toISOString(), pct: 50, weekly: 60, top },
+  ]]])
+  setupWeek(on, store, { sessions: [], weekly: [], titles: {} })
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  await $.command.run({ command: 'uso-historial', args: '' })
+  const pane = await $.ui.mount({
+    plugin: 'uso-por-sesion', component: 'Pane', requestId: 'uso-config', surface: 'desktop',
+    props: { title: 'Uso por sesión', isFocused: false, bodyColumns: 60, placement: 'dock', scroll: { offset: 0, bodyRows: 40 }, view: {} },
+  })
+  const who = JSON.stringify(await pane.find({ key: 'who' }))
+  expect(who).toContain('Sesión 62')
+  expect(who.includes('Sesión 63')).toBe(false)
+  await pane.unmount()
+})
+
+for (const [name, base, from] of [['se recupera completo si solo quedaron los últimos días', undefined, 0], ['relee solo desde el día que falta', { '2026-01-05': 7 }, 1]] as const) {
+  test(`el calendario ${name}`, async ($, on) => {
+    const reset = new Date(Date.now() - 10 * 86400e3)
+    const k = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+    const store = new Map<string, unknown>([['config', { lang: 'es', sleepStart: 0, sleepEnd: 0 }], ['uso-dias', { [k(new Date())]: 3 }], ['uso-dias-completo', true],
+      ['historial', [{ resetsAt: reset.toISOString(), pct: 50, weekly: 60, top: [] }]], ...(base ? [['uso-dias-base', base] as [string, unknown]] : [])])
+    const runs: string[][] = []
+    setupWeek(on, store, argv => {
+      runs.push(argv)
+      return argv.includes('cost') ? { usd: 9, days: { [k(reset)]: 9 } } : { sessions: [], weekly: [], titles: {} }
+    })
+    on('ui.open', () => ({ value: { isPlaced: true } }))
+    await $.command.run({ command: 'uso-historial', args: '' })
+    const pane = await $.ui.mount({
+      plugin: 'uso-por-sesion', component: 'Pane', requestId: 'uso-config', surface: 'desktop',
+      props: { title: 'Uso por sesión', isFocused: false, bodyColumns: 60, placement: 'dock', scroll: { offset: 0, bodyRows: 40 }, view: {} },
+    })
+    for (let n = 0; n < 300 && !store.has('uso-dias-intento'); n++) await new Promise(r => setTimeout(r, 10))
+    expect(store.get('uso-dias-base')).toEqual({ ...base, [k(reset)]: 9, [k(new Date())]: 3 })
+    const cost = runs.find(a => a.includes('cost'))!
+    const start = new Date(reset.getTime() - 5 * 3600e3).setHours(0, 0, 0, 0)
+    expect(cost[cost.indexOf('cost') + 1]).toBe(String(from ? start : 0))
+    await pane.unmount()
+  })
+}
+
+test('el calendario muestra al instante los días que solo tienen ventanas de 5 h guardadas', async ($, on) => {
+  const store = new Map<string, unknown>([['config', { lang: 'es', sleepStart: 0, sleepEnd: 0 }], ['uso-dias-intento', Date.now()], ['uso-dias-base', { '2026-01-05': 7 }],
+    ['historial', [{ resetsAt: new Date(Date.now() - 3 * 86400e3).toISOString(), pct: 47, weekly: 60, top: [] }]]])
+  setupWeek(on, store, { sessions: [], weekly: [], titles: {} })
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  await $.command.run({ command: 'uso-historial', args: '' })
+  const pane = await $.ui.mount({
+    plugin: 'uso-por-sesion', component: 'Pane', requestId: 'uso-config', surface: 'desktop',
+    props: { title: 'Uso por sesión', isFocused: false, bodyColumns: 60, placement: 'dock', scroll: { offset: 0, bodyRows: 40 }, view: {} },
+  })
+  expect(JSON.stringify(await pane.find({ type: 'Svg' }))).toContain('47 % de bloque de 5 h')
+  await pane.unmount()
+})

@@ -34,8 +34,9 @@ const WEEK_COSTS_KEY = 'costo-semanas-v2'
 const COSTING = new Set<string>()
 // Uso por día (USD a precios de API) para el calendario del historial. Se guarda porque Claude Code borra los registros viejos.
 const DAYS_KEY = 'uso-dias'
-// Marca de que ya se leyeron una vez todos los registros para rellenar los días anteriores al calendario.
-const DAYS_FILLED_KEY = 'uso-dias-completo'
+// Días recuperados leyendo todos los registros, y cuándo se intentó por última vez. Solo los escribe fillDays.
+const DAYS_BASE_KEY = 'uso-dias-base'
+const DAYS_TRIED_KEY = 'uso-dias-intento'
 const daysRev = atom({ plugin: 'uso-por-sesion', key: 'daysRev' } as const, 0)
 let daysBusy = false
 // Un solo intento por sesión: si falla, no se repite en cada redibujo.
@@ -76,7 +77,8 @@ const sysLang = (): Lang => {
     return 'en'
   }
 }
-const NUM_DEFAULTS = { brakeAt: 83, closeMargin: 2, marginMin: 2, defaultCap: 35, warnPct: 80, maxBypass: 1, capStep: 10, sleepOn: 1, sleepStart: 23, sleepEnd: 7 }
+// brakeOn: freno global (1 = activado). resumeNext: si Anthropic corta, retomar en el próximo bloque de 5 h.
+const NUM_DEFAULTS = { brakeOn: 1, resumeNext: 1, brakeAt: 83, closeMargin: 2, marginMin: 2, defaultCap: 35, warnPct: 80, maxBypass: 1, capStep: 10, sleepOn: 1, sleepStart: 23, sleepEnd: 7 }
 type NumKey = keyof typeof NUM_DEFAULTS
 const DEFAULTS: typeof NUM_DEFAULTS & { lang: Lang } = { ...NUM_DEFAULTS, lang: sysLang() }
 type Cfg = typeof DEFAULTS
@@ -351,7 +353,7 @@ function historyChart(list: Bucket[], width: number, showBrake: boolean) {
       out += `<text x="${cx}" y="${ht - bottom + 14}" class="m" text-anchor="middle">${esc(b.label)}</text>`
     }
   })
-  if (showBrake) out += `<line x1="${left}" x2="${width - 4}" y1="${y(CFG.brakeAt)}" y2="${y(CFG.brakeAt)}" stroke="#ef4444" stroke-width="1" stroke-dasharray="4 3"/>`
+  if (showBrake && CFG.brakeOn) out += `<line x1="${left}" x2="${width - 4}" y1="${y(CFG.brakeAt)}" y2="${y(CFG.brakeAt)}" stroke="#ef4444" stroke-width="1" stroke-dasharray="4 3"/>`
   let lx = left
   for (const [title, c] of [...legend].slice(0, 4)) {
     const label = title.length > 22 ? `${title.slice(0, 21)}…` : title
@@ -574,7 +576,7 @@ async function refresh($: $T) {
       let stop: 'pausa' | 'tope' | 'freno' | 'limite' | undefined
       // Con ∞ o en horario de sueño no frena nada: cerca del límite real solo se avisa (el corte de Anthropic no se adelanta).
       if (sh.bypass || night) { /* sin freno */ }
-      else if (five.percentUsed >= CFG.brakeAt && !approved && !(await ok(brakeOkKey(sh.id)))) stop = 'freno'
+      else if (CFG.brakeOn && five.percentUsed >= CFG.brakeAt && !approved && !(await ok(brakeOkKey(sh.id)))) stop = 'freno'
       else if (!night && sh.cap !== undefined && sh.pct >= Math.max(0, sh.cap - CFG.closeMargin) && !(await ok(capOkKey(sh.id)))) stop = 'tope'
       if (stop) Object.assign(sh, { stop, until })
     }
@@ -706,16 +708,45 @@ async function saveDays($: $T, found: Record<string, number> | undefined) {
   if (changed) await $.store.set(DAYS_KEY, days)
 }
 
-// Rellena los días pasados: una sola vez, la primera que se abre el historial. Después los días salen gratis de la
-// lectura que ya se hace para la franja (refresh).
-async function fillDays($: $T) {
-  if (daysBusy || (await $.store.get(DAYS_FILLED_KEY))) return
+// Días guardados: lo que anota cada lectura de la franja más lo recuperado de los registros; por día vale el mayor.
+async function loadDays($: $T): Promise<Record<string, number>> {
+  const out: Record<string, number> = {}
+  for (const raw of [await $.store.get(DAYS_BASE_KEY), await $.store.get(DAYS_KEY)]) {
+    if (!raw || typeof raw !== 'object') continue
+    for (const [d, v] of Object.entries(raw as Record<string, number>)) out[d] = Math.max(out[d] ?? 0, v)
+  }
+  return out
+}
+
+// Desde cuándo hay que releer los registros: 0 = nunca se han leído completos; null = no falta nada.
+// Falta un día si hay una ventana de 5 h con uso y ni el día en que empezó ni el de su reinicio tienen gasto anotado.
+async function daysMissingFrom($: $T): Promise<number | null> {
+  if (!(await $.store.get(DAYS_BASE_KEY))) return 0
+  const tried = await $.store.get(DAYS_TRIED_KEY)
+  if (typeof tried === 'number' && Date.now() - tried < 86400e3) return null
+  const days = await loadDays($)
+  const raw = await $.store.get(HISTORY_KEY)
+  const gaps = (Array.isArray(raw) ? (raw as HistoryBlock[]) : [])
+    .filter(b => b.pct >= 1)
+    .map(b => ({ start: new Date(Date.parse(b.resetsAt) - FIVE_HOURS), end: new Date(b.resetsAt) }))
+    .filter(b => !days[calKey(b.start)] && !days[calKey(b.end)])
+    .map(b => new Date(b.start).setHours(0, 0, 0, 0))
+  return gaps.length ? Math.min(...gaps) : null
+}
+
+// Rellena los días pasados al abrir el historial: todo la primera vez y después solo si aparecen huecos (máximo una vez al día).
+// Va en una clave aparte que las lecturas de la franja no tocan: con varias sesiones abiertas, una no borra lo recuperado por otra.
+async function fillDays($: $T, from: number) {
+  if (daysBusy) return
   daysBusy = true
   try {
-    const r = await $.process.run(['node', `${$.plugin.root}/hooks/scan.js`, 'cost', '0', String(Date.now())], { timeoutMs: 600000 })
+    const r = await $.process.run(['node', `${$.plugin.root}/hooks/scan.js`, 'cost', String(from), String(Date.now())], { timeoutMs: 600000 })
     if (r.exitCode !== 0) return
-    await saveDays($, (JSON.parse(r.stdout) as { days?: Record<string, number> }).days)
-    await $.store.set(DAYS_FILLED_KEY, true)
+    const found = (JSON.parse(r.stdout) as { days?: Record<string, number> }).days ?? {}
+    const base = await loadDays($)
+    for (const [d, v] of Object.entries(found)) base[d] = Math.max(base[d] ?? 0, Math.round(v * 100) / 100)
+    await $.store.set(DAYS_BASE_KEY, base)
+    await $.store.set(DAYS_TRIED_KEY, Date.now())
   } finally {
     daysBusy = false
     await update($, daysRev, n => n + 1)
@@ -726,7 +757,13 @@ const calKey = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padSt
 
 // Calendario: una columna por semana (de lunes a domingo) y un cuadro por día, más azul mientras más uso.
 // Los 4 tonos reparten los días con uso en cuartos, para que un día extremo no deje a los demás pálidos.
-function calendarChart(days: Record<string, number>, width: number, now: Date): { svg: string; height: number; from: string } {
+function calendarChart(spent: Record<string, number>, blocks: Record<string, number>, width: number, now: Date): { svg: string; height: number; from: string } {
+  // Un día sin gasto anotado toma su color del % de ventanas de 5 h ya guardado, llevado a US$ con la relación de los días que tienen ambos.
+  const both = Object.keys(blocks).filter(d => spent[d]! > 0)
+  const sum = (o: Record<string, number>) => both.reduce((a, d) => a + o[d]!, 0)
+  const ratio = both.length ? sum(spent) / sum(blocks) : 1
+  const days = { ...spent }
+  for (const [d, p] of Object.entries(blocks)) if (!(days[d]! > 0)) days[d] = p * ratio
   const left = 30, top = 16, cell = 11, step = 14
   const weeks = Math.min(53, Math.max(4, Math.floor((width - left) / step)))
   const loc = CFG.lang === 'en' ? 'en-US' : 'es-CL'
@@ -755,7 +792,7 @@ function calendarChart(days: Record<string, number>, width: number, now: Date): 
       }
       const v = days[key] ?? 0
       const name = d.toLocaleDateString(loc, { weekday: 'long', day: 'numeric', month: 'long' })
-      out += square(x, top + r * step, v > 0 ? 1 + cut.filter(c => v >= c).length : 0, `${name}: ${v > 0 ? usd(v) : L('sin uso registrado', 'no recorded usage')}`)
+      out += square(x, top + r * step, v > 0 ? 1 + cut.filter(c => v >= c).length : 0, `${name}: ${spent[key]! > 0 ? usd(v) : v > 0 ? L(`${fmt(blocks[key]!)} % de bloque de 5 h`, `${fmt(blocks[key]!)} % of a 5-hour block`) : L('sin uso registrado', 'no recorded usage')}`)
     }
   }
   const ly = height - 12
@@ -816,16 +853,14 @@ async function stopReason($: $T): Promise<{ kind: string; text: string; until?: 
   const resumeAt = hhmm(new Date(Date.parse(l.resetsAt) + resumeMargin()).toISOString())
   const bypass = sameBlock(await $.store.get(bypassKey(me)), l.resetsAt)
   const night = sleepsThrough(l.resetsAt)
-  if (night && !bypass && l.pct >= 100 - CFG.closeMargin) {
-    return { kind: 'limite', text: L(`Aviso: el bloque de 5 h va en ${fmt(l.pct)} % y Anthropic cortará al llegar a 100 % (se reinicia a las ${resumeAt}). Nada se detiene antes.`,
-      `Heads-up: the 5-hour block is at ${fmt(l.pct)} % and Anthropic will cut off at 100 % (it resets at ${resumeAt}). Nothing is stopped before that.`) }
-  }
-  if (bypass && l.pct >= 100 - CFG.closeMargin) {
-    return { kind: 'limite', text: L(`Aviso: el bloque de 5 h va en ${fmt(l.pct)} % y Anthropic cortará al llegar a 100 % (se reinicia a las ${resumeAt}). Nada se detiene antes.`,
-      `Heads-up: the 5-hour block is at ${fmt(l.pct)} % and Anthropic will cut off at 100 % (it resets at ${resumeAt}). Nothing is stopped before that.`) }
-  }
+  const nearLimit = l.pct >= 100 - CFG.closeMargin
+  const headsUp = () => ({ kind: 'limite', text: L(`Aviso: el bloque de 5 h va en ${fmt(l.pct)} % y Anthropic cortará al llegar a 100 % (se reinicia a las ${resumeAt}). Nada se detiene antes.`,
+    `Heads-up: the 5-hour block is at ${fmt(l.pct)} % and Anthropic will cut off at 100 % (it resets at ${resumeAt}). Nothing is stopped before that.`) })
+  if ((night || bypass) && nearLimit) return headsUp()
+  // La prueba del freno funciona aunque el freno global esté desactivado.
+  const brakeOn = CFG.brakeOn || !!(await activeTest($))
   const brakeOk = bypass || sameBlock(await $.store.get(APPROVED_KEY), l.resetsAt) || sameBlock(await $.store.get(brakeOkKey(me)), l.resetsAt)
-  if (!night && l.pct >= CFG.brakeAt && !brakeOk) {
+  if (brakeOn && !night && l.pct >= CFG.brakeAt && !brakeOk) {
     const free = ((await read($, snapshot))?.sessions ?? []).filter(s => s.bypass).map(s => s.title)
     return { kind: 'freno', text: L(`Freno de uso: el bloque de 5 h va en ${fmt(l.pct)} % (freno ${CFG.brakeAt} %).${free.length ? ` Sigue sin freno: ${free.join(', ')}.` : ''} Se reanuda sola a las ${resumeAt}; ${C('uso-continuar')} la libera antes.`,
       `Usage brake: the 5-hour block is at ${fmt(l.pct)} % (brake ${CFG.brakeAt} %).${free.length ? ` Still without brake: ${free.join(', ')}.` : ''} It resumes on its own at ${resumeAt}; ${C('uso-continuar')} releases it sooner.`) }
@@ -836,6 +871,8 @@ async function stopReason($: $T): Promise<{ kind: string; text: string; until?: 
     return { kind: 'tope', text: L(`Tope de esta sesión: lleva ${fmt(mine)} % del bloque de 5 h (tope ${fmt(cap)} %). Se reanuda sola tras el reinicio; ${C('uso-continuar')} la libera antes.`,
       `This session's cap: it has used ${fmt(mine)} % of the 5-hour block (cap ${fmt(cap)} %). It resumes on its own after the reset; ${C('uso-continuar')} releases it sooner.`) }
   }
+  // Freno global desactivado: los topes por sesión siguen; cerca del límite real solo se avisa.
+  if (!CFG.brakeOn && nearLimit) return headsUp()
   return null
 }
 
@@ -848,7 +885,7 @@ async function limitNote($: $T, text: string, agentId?: string) {
   await $.store.set(key, l.resetsAt)
   $.ui.toast(text)
   // Si Anthropic corta, la sesión se retoma sola en el próximo bloque con un prompt programado (visible y cancelable en la cola).
-  if (!agentId) {
+  if (!agentId && CFG.resumeNext) {
     const sid = await $.session.id()
     const resume = RESUME_TEXT().limite
     const list = await schedList($)
@@ -1685,6 +1722,11 @@ export const register: Register = on => {
       const set = async (k: keyof Cfg, v: number | Lang) => {
         await $.store.set(CFG_KEY, { ...(await loadCfg($)), [k]: v })
         await loadCfg($)
+        // Al apagar la reanudación se cancelan las que el mod ya había dejado en la cola.
+        if (k === 'resumeNext' && !v) {
+          const text = RESUME_TEXT().limite
+          for (const it of (await schedList($)).filter(i => i.text === text)) await schedDelete($, it.id)
+        }
         await refresh($).catch(() => {})
         await syncStop($)
         await update($, cfgTab, () => 'ajustes')
@@ -1692,7 +1734,7 @@ export const register: Register = on => {
       // Hora del día en medias horas (23.5 = 23:30).
       const clock = (v: number) => `${String(Math.floor(v)).padStart(2, '0')}:${v % 1 ? '30' : '00'}`
       const rows: { k: NumKey; label: string; hint: string; step: number; min: number; max: number; wrap?: boolean; show: (v: number) => string }[] = [
-        { k: 'brakeAt', label: L('Freno global', 'Global brake'), hint: L('Al llegar a este % del bloque de 5 h se frenan todas las sesiones. Lo que queda sobre el freno es el margen para cerrar ordenado.', 'When the 5-hour block reaches this %, all sessions are braked. What is left above the brake is the margin to wrap up cleanly.'), step: 1, min: 50, max: 99, show: v => `${v} %` },
+        { k: 'brakeAt', label: L('Frenar al llegar a', 'Brake at'), hint: L('Al llegar a este % del bloque de 5 h se frenan todas las sesiones. Lo que queda sobre el freno es el margen para cerrar ordenado.', 'When the 5-hour block reaches this %, all sessions are braked. What is left above the brake is the margin to wrap up cleanly.'), step: 1, min: 50, max: 99, show: v => `${v} %` },
         { k: 'closeMargin', label: L('Margen de cierre', 'Wrap-up margin'), hint: L('Cuánto antes del tope de una sesión empieza el cierre ordenado (y, cerca del 100 %, cuándo se avisa que viene el corte).', "How far before a session's cap the clean wrap-up starts (and, near 100 %, when the cutoff heads-up is given)."), step: 1, min: 0, max: 10, show: v => `${v} %` },
         { k: 'marginMin', label: L('Reanudar tras el reinicio', 'Resume after reset'), hint: L('Minutos de espera después del reinicio antes de retomar las sesiones frenadas.', 'Minutes to wait after the reset before braked sessions pick up again.'), step: 1, min: 0, max: 30, show: v => `${v} min` },
         { k: 'defaultCap', label: L('Tope por defecto', 'Default cap'), hint: L('Tope con que parte toda sesión que no tenga uno propio. 0 = sin tope.', "Cap every session starts with when it has none of its own. 0 = no cap."), step: 5, min: 0, max: 100, show: v => (v ? `${v} %` : L('sin tope', 'no cap')) },
@@ -1724,12 +1766,27 @@ export const register: Register = on => {
               <Text size="caption" dimColor>{r.hint}{cfg[r.k] === DEFAULTS[r.k] ? '' : L(` Por defecto: ${r.show(DEFAULTS[r.k])}.`, ` Default: ${r.show(DEFAULTS[r.k])}.`)}</Text>
             </Box>
             )
+            const toggle = (k: 'brakeOn' | 'resumeNext', label: string, hint: string) => (
+              <Box key={k} flexDirection="column">
+                <Box flexDirection="row" alignItems="center" gap="sm" minHeight={2}>
+                  <Text weight="medium">{label}</Text>
+                  <Box flexGrow={1} />
+                  <Button key={`${k}-sw`} label={cfg[k] ? L('Activado', 'On') : L('Desactivado', 'Off')} variant={cfg[k] ? 'primary' : 'secondary'} onPress={() => void set(k, cfg[k] ? 0 : 1)} />
+                </Box>
+                <Text size="caption" dimColor>{hint}</Text>
+              </Box>
+            )
             const isSleep = (k: NumKey) => k === 'sleepStart' || k === 'sleepEnd'
             const rule = <Text dimColor wrap="truncate">{'─'.repeat(Math.max(20, Math.min(120, (e.props.bodyColumns ?? 60) - 4)))}</Text>
             return (
               <Box flexDirection="column" gap="sm">
                 <Text weight="semibold">{L('Freno y topes', 'Brake and caps')}</Text>
-                {rows.filter(r => !isSleep(r.k)).map(row)}
+                {toggle('brakeOn', L('Freno global', 'Global brake'), cfg.brakeOn
+                  ? L('Detiene todas las sesiones antes del límite del bloque de 5 h y las retoma tras el reinicio.', 'Stops every session before the 5-hour block limit and resumes them after the reset.')
+                  : L('Nada se detiene por el uso total: cerca del 100 % solo se le avisa a Claude. Los topes por sesión y las pausas siguen funcionando.', 'Nothing stops because of total usage: near 100 % Claude only gets a heads-up. Per-session caps and pauses still work.'))}
+                {toggle('resumeNext', L('Retomar en el siguiente bloque de 5 horas', 'Resume in the next 5-hour block'),
+                  L('Si una sesión sin freno llega cerca del 100 %, deja programado un prompt para que continúe sola tras el reinicio. Puedes cancelarlo en la cola.', 'When a session without brake gets close to 100 %, a prompt is queued so it continues on its own after the reset. You can cancel it in the queue.'))}
+                {rows.filter(r => !isSleep(r.k) && (cfg.brakeOn || r.k !== 'brakeAt')).map(row)}
                 {rule}
                 <Box flexDirection="row" alignItems="center" gap="sm" minHeight={2}>
                   <Text weight="semibold">☾ {L('Horario de sueño', 'Sleep hours')}</Text>
@@ -1828,7 +1885,14 @@ export const register: Register = on => {
     const range = await read($, histRange)
     const perSession = range === 'semana' || range === 'mes'
     const whoPick = perSession ? await read($, histSession) : ''
-    const titles = [...new Set(all.filter(b => Date.now() - Date.parse(b.resetsAt) < 31 * 86400e3).flatMap(b => b.top.map(t => t.title)))]
+    // El selector admite 64 opciones como máximo ("Todas" + 63) y, si se pasa, no se dibuja nada: van las sesiones con más uso.
+    const usedBy = new Map<string, number>()
+    for (const b of all) {
+      if (Date.now() - Date.parse(b.resetsAt) >= 31 * 86400e3) continue
+      for (const t of b.top) usedBy.set(t.title, (usedBy.get(t.title) ?? 0) + t.pct)
+    }
+    const top = new Set([...usedBy].sort((x, y) => Number(y[0] === whoPick) - Number(x[0] === whoPick) || y[1] - x[1]).slice(0, 63).map(([t]) => t))
+    const titles = [...usedBy.keys()].filter(t => top.has(t))
     // Una sesión elegida que ya no aparece en el último mes vuelve a "Todas".
     const who = titles.includes(whoPick) ? whoPick : ''
     const groupPick = await read($, histGroup)
@@ -1865,11 +1929,14 @@ export const register: Register = on => {
     await read($, daysRev)
     if (!FILL_TRIED.done) {
       FILL_TRIED.done = true
-      void fillDays($).catch(() => {})
+      // Aquí solo se lee: mientras se dibuja el panel no se puede guardar nada.
+      const from = await daysMissingFrom($)
+      if (from !== null) void fillDays($, from).catch(() => {})
     }
-    const rawDays = await $.store.get(DAYS_KEY)
-    const days = rawDays && typeof rawDays === 'object' ? (rawDays as Record<string, number>) : null
-    const cal = days && Object.keys(days).length ? calendarChart(days, width, new Date()) : null
+    const days = await loadDays($)
+    const blockDays: Record<string, number> = {}
+    for (const b of all) if (b.pct > 0) blockDays[calKey(new Date(b.resetsAt))] = (blockDays[calKey(new Date(b.resetsAt))] ?? 0) + b.pct
+    const cal = Object.keys(days).length || Object.keys(blockDays).length ? calendarChart(days, blockDays, width, new Date()) : null
     const ranges = [
       { value: 'semana', label: L('Última semana', 'Last week') },
       { value: 'mes', label: L('Último mes', 'Last month') },
@@ -1887,6 +1954,7 @@ export const register: Register = on => {
               : <Text size="caption" dimColor>{daysBusy
                 ? L('Leyendo tus registros por primera vez… puede tardar unos minutos.', 'Reading your logs for the first time… this can take a few minutes.')
                 : L('Aún no hay días con uso registrado.', 'No days with recorded usage yet.')}</Text>}
+            {cal && daysBusy && <Text size="caption" dimColor>{L('Recuperando los días anteriores desde tus registros… puede tardar unos minutos.', 'Recovering earlier days from your logs… this can take a few minutes.')}</Text>}
           </Box>
         )}
         <Box flexDirection={(e.props.bodyColumns ?? 60) >= 110 ? "row" : "column"} flexWrap="wrap" gap="sm" alignItems={(e.props.bodyColumns ?? 60) >= 110 ? "center" : "flex-start"}>
@@ -1907,7 +1975,7 @@ export const register: Register = on => {
           <Box flexDirection="column" gap="sm">
             <Text size="caption" weight="medium">{unit}</Text>
             <Svg source={historyChart(buckets, width, byBlock)} alt={L('Uso en el periodo', 'Usage in the period')} width={width} height={222} isInteractive />
-            {byBlock && <Text size="caption" dimColor>{L(`Cada barra es una ventana de 5 h, rotulada con la hora en que se reinició; las líneas punteadas separan los días. Línea roja: freno del ${CFG.brakeAt} %.`, `Each bar is a 5-hour window, labeled with the time it reset; dashed lines separate days. Red line: ${CFG.brakeAt} % brake.`)}</Text>}
+            {byBlock && <Text size="caption" dimColor>{L(`Cada barra es una ventana de 5 h, rotulada con la hora en que se reinició; las líneas punteadas separan los días.${CFG.brakeOn ? ` Línea roja: freno del ${CFG.brakeAt} %.` : ''}`, `Each bar is a 5-hour window, labeled with the time it reset; dashed lines separate days.${CFG.brakeOn ? ` Red line: ${CFG.brakeAt} % brake.` : ''}`)}</Text>}
             {!byBlock && perSession && <Text size="caption" dimColor>{L('Cada barra suma los % de las ventanas de 5 h de ese día: 150 % equivale a una ventana y media gastada.', "Each bar adds up the % of that day's 5-hour windows: 150 % means one and a half windows used.")}</Text>}
           </Box>
         )}

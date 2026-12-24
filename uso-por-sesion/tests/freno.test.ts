@@ -177,3 +177,50 @@ test('en horario de sueño nada se detiene: cerca del 100 % solo avisa', async (
   const p = await $.prompt.submit({ text: 'hola' })
   expect('drop' in p).toBe(false)
 })
+
+test('con el freno global desactivado nada se detiene y se retoma en el próximo bloque', async ($, on) => {
+  const { store } = engine(on, 98.5)
+  store.set('config', { lang: 'es', brakeOn: 0, sleepStart: 0, sleepEnd: 0 })
+  const r = await $.tool.call({ tool: 'Bash', command: 'ls' })
+  expect('deny' in r).toBe(false)
+  expect(String((r as { context?: string[] }).context)).toContain('Anthropic cortará')
+  expect('drop' in (await $.prompt.submit({ text: 'hola' }))).toBe(false)
+  expect((store.get('programados') as unknown[]).length).toBe(1)
+})
+
+test('sin "retomar en el siguiente bloque" avisa, pero no programa nada', async ($, on) => {
+  const { store } = engine(on, 98.5)
+  store.set('config', { lang: 'es', brakeOn: 0, resumeNext: 0, sleepStart: 0, sleepEnd: 0 })
+  const r = await $.tool.call({ tool: 'Bash', command: 'ls' })
+  expect(String((r as { context?: string[] }).context)).toContain('Anthropic cortará')
+  expect(store.get('programados')).toBeUndefined()
+})
+
+test('con el freno global desactivado una sesión pausada sigue detenida', async ($, on) => {
+  const { store } = engine(on, 90)
+  store.set('config', { lang: 'es', brakeOn: 0, sleepStart: 0, sleepEnd: 0 })
+  store.set('pausa:yo', true)
+  expect('deny' in (await $.tool.call({ tool: 'Bash', command: 'ls' }))).toBe(true)
+})
+
+test('los interruptores de configuración apagan el freno y cancelan la reanudación en cola', async ($, on) => {
+  const { store } = engine(on, 98.5)
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  store.set('config', { lang: 'es', brakeOn: 0, sleepStart: 0, sleepEnd: 0 })
+  await $.tool.call({ tool: 'Bash', command: 'ls' })
+  store.set('config', { lang: 'es', sleepStart: 0, sleepEnd: 0 })
+  await $.command.run({ command: 'uso-config', args: '' })
+  const ui = await $.ui.mount({
+    plugin: 'uso-por-sesion', component: 'Pane', requestId: 'uso-config', surface: 'desktop',
+    props: { title: 'Uso por sesión', isFocused: false, bodyColumns: 60, placement: 'dock', scroll: { offset: 0, bodyRows: 20 }, view: {} },
+  })
+  expect(await ui.find({ type: 'Text', text: /^83 %$/ })).toBeTruthy()
+  await ui.press({ key: 'brakeOn-sw' })
+  expect((store.get('config') as { brakeOn: number }).brakeOn).toBe(0)
+  expect(await ui.find({ type: 'Text', text: /^83 %$/ })).toBeFalsy()
+  expect((store.get('programados') as unknown[]).length).toBe(1)
+  await ui.press({ key: 'resumeNext-sw' })
+  expect((store.get('config') as { resumeNext: number }).resumeNext).toBe(0)
+  expect((store.get('programados') as unknown[]).length).toBe(0)
+  await ui.unmount()
+})
